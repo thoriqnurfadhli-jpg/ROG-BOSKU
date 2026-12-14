@@ -1,0 +1,80 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cari dan ekstrak ZIP proyek
+        run: |
+          set -e
+          cands=()
+          for z in *.zip; do
+            [ -e "$z" ] || continue
+            if unzip -l "$z" | grep -qE '(^| |/)settings\.gradle(\.kts)?$'; then
+              cands+=("$z")
+            fi
+          done
+          if [ ${#cands[@]} -eq 0 ]; then
+            echo "::error::Tidak ada ZIP proyek di root repo (ZIP harus berisi settings.gradle.kts)."
+            ls -la
+            exit 1
+          fi
+          PROJECT_ZIP=$(printf '%s\n' "${cands[@]}" | sort -V | tail -n1)
+          echo "ZIP proyek yang dipakai: $PROJECT_ZIP"
+          rm -rf _proj && mkdir _proj
+          unzip -q "$PROJECT_ZIP" -d _proj
+          SETTINGS=$(find _proj -maxdepth 3 -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' | head -n1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle(.kts) tidak ditemukan setelah ekstrak."
+            find _proj -maxdepth 3
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+          echo "Folder proyek: $(dirname "$SETTINGS")"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Validasi nama file resource (a-z, 0-9, _ ; tidak boleh diawali angka)
+        run: |
+          cd "$PROJECT_DIR"
+          bad=$(find app/src/main/res -type f \( -path '*/drawable*/*' -o -path '*/raw/*' -o -path '*/mipmap*/*' \) -printf '%f\n' | grep -vE '^[a-z_][a-z0-9_]*(\.9)?\.[a-z0-9]+$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Nama file resource tidak valid untuk AAPT2:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Buat Gradle wrapper
+        run: |
+          cd "$PROJECT_DIR"
+          gradle wrapper --gradle-version 8.9
+
+      - name: Build debug APK
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rog-panel-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
